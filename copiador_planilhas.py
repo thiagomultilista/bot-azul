@@ -20,6 +20,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
+import warnings
+
+
+warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
 
 @dataclass
