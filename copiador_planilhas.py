@@ -13,13 +13,13 @@ instalar o ``xlrd`` na versão ``1.2.0`` para garantir suporte ao formato
 
 from __future__ import annotations
 
-import os
 import shutil
 import unicodedata
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 
 @dataclass
@@ -35,6 +35,7 @@ class FieldMapping:
     label_variants: Sequence[str]
     search_priority: Sequence[str] = ("down", "right")
     context: Optional[ContextRequirement] = None
+    default_sources: Sequence[str] = ()
 
 
 @dataclass
@@ -173,6 +174,25 @@ def index_to_a1(row: int, col: int) -> str:
     return f"{label}{row + 1}"
 
 
+def a1_to_index(cell_ref: str) -> Optional[Tuple[int, int]]:
+    """Converte uma referência estilo A1 em índices baseados em zero."""
+
+    match = re.fullmatch(r"([A-Za-z]+)([0-9]+)", cell_ref.strip())
+    if not match:
+        return None
+
+    col_letters, row_digits = match.groups()
+    col_letters = col_letters.upper()
+    col_number = 0
+    for char in col_letters:
+        col_number = col_number * 26 + (ord(char) - 64)
+    row_index = int(row_digits) - 1
+    col_index = col_number - 1
+    if row_index < 0 or col_index < 0:
+        return None
+    return row_index, col_index
+
+
 def value_is_present(value: object) -> bool:
     if value is None:
         return False
@@ -194,6 +214,119 @@ def clean_value(value: object) -> Optional[str]:
     if isinstance(value, (int,)):  # pragma: no cover - comportamento trivial
         return str(value)
     return str(value)
+
+
+def manual_input_to_value(
+    manual_input: str, sheet: SheetData
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Interpreta entrada manual como referência de célula quando possível."""
+
+    manual_input = manual_input.strip()
+    if not manual_input:
+        return None, None, "mantido vazio"
+
+    coord = a1_to_index(manual_input)
+    if coord is not None:
+        row, col = coord
+        value = sheet.get(row, col)
+        cleaned = clean_value(value)
+        if cleaned is not None:
+            return cleaned, manual_input.upper(), "obtido por referência manual"
+        return None, manual_input.upper(), "célula informada está vazia"
+
+    return manual_input, None, "informado manualmente"
+
+
+def fetch_from_default_sources(
+    sheet: SheetData, mapping: FieldMapping
+) -> Tuple[Optional[str], Optional[str], str]:
+    for ref in mapping.default_sources:
+        coord = a1_to_index(ref)
+        if coord is None:
+            continue
+        row, col = coord
+        value = sheet.get(row, col)
+        if value_is_present(value):
+            return clean_value(value), ref.upper(), "obtido da célula padrão"
+    return None, None, "não encontrado"
+
+
+def confirm_or_adjust_value(
+    mapping: FieldMapping,
+    value: Optional[str],
+    origin_cell: Optional[str],
+    status: str,
+    sheet: SheetData,
+) -> Tuple[Optional[str], Optional[str], str]:
+    status_notified = False
+
+    while True:
+        if status and status not in {
+            "ok",
+            "mantido",
+            "obtido da célula padrão",
+            "informado manualmente",
+            "obtido por referência manual",
+        } and not status_notified:
+            print(f"Aviso para '{mapping.description}': {status}.")
+            status_notified = True
+
+        display_value = value if value is not None else "<vazio>"
+        origin_display = origin_cell or "não localizado"
+
+        if value is None:
+            prompt = (
+                f"{mapping.description}: nenhum valor detectado. "
+                "Informe uma célula/valor (ou pressione Enter para manter vazio): "
+            )
+        else:
+            prompt = (
+                f"{mapping.description}: '{display_value}' (origem {origin_display}). "
+                "Pressione Enter para manter ou informe nova célula/valor: "
+            )
+
+        user_input = input(prompt)
+        if not user_input.strip():
+            return value, origin_cell, status or "mantido"
+
+        manual_value, manual_origin, manual_status = manual_input_to_value(
+            user_input, sheet
+        )
+
+        if manual_value is None and manual_origin is not None:
+            print(
+                f"  -> A célula {manual_origin} está vazia. Tente outra referência ou digite um valor."
+            )
+            status = manual_status
+            continue
+
+        if manual_value is None and manual_origin is None:
+            print("  -> Mantendo valor atual.")
+            status = manual_status
+            continue
+
+        new_origin = manual_origin if manual_origin is not None else "informado pelo usuário"
+        print(f"  -> Valor atualizado para '{manual_value}' ({new_origin}).")
+        return manual_value, new_origin, manual_status
+
+
+def print_summary(results: Sequence[MappingResult]) -> None:
+    for result in results:
+        display_value = result.value or "<vazio>"
+        origin = result.source_cell or "não localizado"
+        status_note = ""
+        status = (result.status or "").strip().lower()
+        if status and status not in {
+            "ok",
+            "mantido",
+            "obtido da célula padrão",
+            "informado manualmente",
+            "obtido por referência manual",
+        }:
+            status_note = f" [status: {result.status}]"
+        print(
+            f"- {result.mapping.description}: {display_value} (origem: {origin}){status_note}"
+        )
 
 
 def context_matches(sheet: SheetData, row: int, col: int, context: ContextRequirement) -> bool:
@@ -306,6 +439,7 @@ def build_mappings() -> List[FieldMapping]:
             "N9",
             ["Nome do Empreendimento"],
             search_priority=("down", "right"),
+            default_sources=("B7",),
         ),
         FieldMapping(
             "UF",
@@ -313,6 +447,7 @@ def build_mappings() -> List[FieldMapping]:
             ["UF"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Nome do Empreendimento"]),
+            default_sources=("J13",),
         ),
         FieldMapping(
             "Município",
@@ -320,12 +455,14 @@ def build_mappings() -> List[FieldMapping]:
             ["Município"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Nome do Empreendimento"]),
+            default_sources=("F13",),
         ),
         FieldMapping(
             "Endereço do Empreendimento",
             "N12",
             ["Endereço do Empreendimento"],
             search_priority=("down", "right"),
+            default_sources=("B10",),
         ),
         FieldMapping(
             "Complemento",
@@ -333,6 +470,7 @@ def build_mappings() -> List[FieldMapping]:
             ["Complemento"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Endereço do Empreendimento"]),
+            default_sources=("J10",),
         ),
         FieldMapping(
             "Bairro",
@@ -340,6 +478,7 @@ def build_mappings() -> List[FieldMapping]:
             ["Bairro"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Endereço do Empreendimento"]),
+            default_sources=("B13",),
         ),
         FieldMapping(
             "CEP",
@@ -347,12 +486,14 @@ def build_mappings() -> List[FieldMapping]:
             ["CEP"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Endereço do Empreendimento"]),
+            default_sources=("L13",),
         ),
         FieldMapping(
             "Proponente / SPE",
             "N15",
             ["Proponente"],
             search_priority=("down", "right"),
+            default_sources=("B16",),
         ),
         FieldMapping(
             "CNPJ Proponente",
@@ -360,6 +501,7 @@ def build_mappings() -> List[FieldMapping]:
             ["CNPJ", "CNPJ/CPF"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Proponente"]),
+            default_sources=("J16",),
         ),
         FieldMapping(
             "Responsável Proponente",
@@ -394,6 +536,7 @@ def build_mappings() -> List[FieldMapping]:
             "N18",
             ["Incorporador"],
             search_priority=("down", "right"),
+            default_sources=("B25",),
         ),
         FieldMapping(
             "CNPJ Incorporador",
@@ -401,6 +544,7 @@ def build_mappings() -> List[FieldMapping]:
             ["CNPJ"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Incorporador"]),
+            default_sources=("J25",),
         ),
         FieldMapping(
             "Responsável Incorporador",
@@ -435,6 +579,7 @@ def build_mappings() -> List[FieldMapping]:
             "N21",
             ["Construtora"],
             search_priority=("down", "right"),
+            default_sources=("B19",),
         ),
         FieldMapping(
             "CNPJ Construtora",
@@ -442,6 +587,7 @@ def build_mappings() -> List[FieldMapping]:
             ["CNPJ"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Construtora"]),
+            default_sources=("J19",),
         ),
         FieldMapping(
             "NDT",
@@ -463,6 +609,7 @@ def build_mappings() -> List[FieldMapping]:
             ["E-mail", "Email"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Construtora"]),
+            default_sources=("J31",),
         ),
         FieldMapping(
             "Responsável Técnico",
@@ -472,6 +619,7 @@ def build_mappings() -> List[FieldMapping]:
                 "Responsável Técnico pela Execução (Declarado na FRE)"
             ],
             search_priority=("down", "right"),
+            default_sources=("B22",),
         ),
         FieldMapping(
             "CPF Responsável Técnico",
@@ -479,6 +627,7 @@ def build_mappings() -> List[FieldMapping]:
             ["CPF"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Responsável Técnico"]),
+            default_sources=("J22",),
         ),
         FieldMapping(
             "CREA/CAU",
@@ -486,6 +635,7 @@ def build_mappings() -> List[FieldMapping]:
             ["CREA", "CREA/CAU"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Responsável Técnico"]),
+            default_sources=("G22",),
         ),
         FieldMapping(
             "Telefone Responsável Técnico",
@@ -506,6 +656,7 @@ def build_mappings() -> List[FieldMapping]:
             "N27",
             ["Nome para contato PRINCIPAL"],
             search_priority=("down", "right"),
+            default_sources=("B31",),
         ),
         FieldMapping(
             "Telefone Contato Principal",
@@ -513,6 +664,7 @@ def build_mappings() -> List[FieldMapping]:
             ["Telefone"],
             search_priority=("down", "right"),
             context=ContextRequirement("row", ["Nome para contato PRINCIPAL"]),
+            default_sources=("G31",),
         ),
         FieldMapping(
             "WhatsApp Contato Principal",
@@ -594,36 +746,43 @@ def main() -> None:
 
     for mapping in mappings:
         value, origin_cell, status = resolve_mapping(source_sheet, mapping)
-        if value is None:
-            print(
-                f"Não foi possível localizar '{mapping.description}'. {status}."
+
+        if value is None and mapping.default_sources:
+            default_value, default_origin, default_status = fetch_from_default_sources(
+                source_sheet, mapping
             )
-            manual = input(
-                "Informe o valor manualmente (ou deixe vazio para manter em branco): "
-            ).strip()
-            if manual:
-                value = manual
-                status = "informado manualmente"
-                origin_cell = "informado pelo usuário"
-            else:
-                status = status or "não encontrado"
-        else:
-            print(
-                f"{mapping.description}: '{value}' (origem {origin_cell or 'desconhecida'})"
-            )
+            if default_value is not None:
+                value = default_value
+                origin_cell = default_origin
+                status = default_status
+
         results.append(
             MappingResult(mapping=mapping, value=value, source_cell=origin_cell, status=status)
         )
 
-    if not any(result.value for result in results):
-        print("Nenhum valor foi capturado. Encerrando sem alterações.")
-        return
+    print("\nResumo inicial dos valores detectados:")
+    print_summary(results)
 
-    print("\nResumo dos valores a copiar:")
-    for result in results:
-        display_value = result.value or "<vazio>"
-        origin = result.source_cell or "não localizado"
-        print(f"- {result.mapping.description}: {display_value} (origem: {origin})")
+    review = input("\nDeseja revisar campos manualmente? (s/N): ").strip().lower()
+    if review == "s":
+        for result in results:
+            value, origin_cell, status = confirm_or_adjust_value(
+                result.mapping,
+                result.value,
+                result.source_cell,
+                result.status,
+                source_sheet,
+            )
+            result.value = value
+            result.source_cell = origin_cell
+            result.status = status
+
+        print("\nResumo atualizado dos valores:")
+        print_summary(results)
+
+    if not any(result.value for result in results):
+        print("Nenhum valor foi definido. Encerrando sem alterações.")
+        return
 
     confirmation = input("\nConfirmar transferência para a planilha destino? (s/N): ").strip().lower()
     if confirmation != "s":
