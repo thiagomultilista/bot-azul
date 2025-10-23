@@ -317,20 +317,18 @@ def confirm_or_adjust_value(
 def print_summary(results: Sequence[MappingResult]) -> None:
     for result in results:
         display_value = result.value or "<vazio>"
-        origin = result.source_cell or "não localizado"
-        status_note = ""
         status = (result.status or "").strip().lower()
-        if status and status not in {
-            "ok",
-            "mantido",
-            "obtido da célula padrão",
-            "informado manualmente",
-            "obtido por referência manual",
-        }:
+        status_note = ""
+        if display_value == "<vazio>" and status not in {
+                "ok",
+                "mantido",
+                "obtido da célula padrão",
+                "informado manualmente",
+                "obtido por referência manual",
+                ""  # campo nunca analisado
+            }:
             status_note = f" [status: {result.status}]"
-        print(
-            f"- {result.mapping.description}: {display_value} (origem: {origin}){status_note}"
-        )
+        print(f"- {result.mapping.description}: {display_value}{status_note}")
 
 
 def context_matches(sheet: SheetData, row: int, col: int, context: ContextRequirement) -> bool:
@@ -767,7 +765,7 @@ def main() -> None:
     print("\nResumo inicial dos valores detectados:")
     print_summary(results)
 
-    review = input("\nDeseja revisar campos manualmente? (s/N): ").strip().lower()
+    review = input("\nDeseja ajustar campos manualmente? (s/N): ").strip().lower()
     if review == "s":
         for result in results:
             value, origin_cell, status = confirm_or_adjust_value(
