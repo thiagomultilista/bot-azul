@@ -22,6 +22,16 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 import warnings
 
+import sys
+try:
+    from tkinter import Tk, filedialog, messagebox, Canvas
+    from tkinter import ttk
+except Exception:  # pragma: no cover - fallback when Tk is not available (e.g., headless)
+    Tk = None
+    filedialog = None
+    messagebox = None
+    ttk = None
+
 
 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
@@ -712,7 +722,7 @@ def build_mappings() -> List[FieldMapping]:
     ]
 
 
-def main() -> None:
+def main_cli() -> None:
     base_dir = Path.cwd()
     files = list_excel_files(base_dir)
     if not files:
@@ -800,5 +810,243 @@ def main() -> None:
     print("Concluído com sucesso!")
 
 
+def run_gui() -> None:
+    if Tk is None:
+        print("Interface gráfica indisponível neste ambiente. Use o modo CLI com --cli.")
+        return
+
+    root = Tk()
+    root.title("Copiador FRE → LAE")
+
+    # State variables
+    state = {
+        "source_path": None,   # Path
+        "dest_path": None,     # Path
+        "reader": None,        # WorkbookReader
+        "sheet_name": None,    # str
+        "sheet": None,         # SheetData
+        "results": [],         # List[MappingResult]
+        "entry_vars": []       # List[tkinter.StringVar] paralelo a results
+    }
+
+    # ----- Helpers -----
+    def select_source():
+        path_str = filedialog.askopenfilename(
+            title="Selecione a planilha FONTE",
+            filetypes=[("Planilhas Excel", "*.xls *.xlsx *.xlsm")]
+        )
+        if not path_str:
+            return
+        try:
+            path = Path(path_str)
+            reader = WorkbookReader(path)
+        except SystemExit as e:
+            messagebox.showerror("Erro", str(e))
+            return
+        except Exception as e:
+            messagebox.showerror("Erro ao abrir planilha", str(e))
+            return
+
+        state["source_path"] = path
+        state["reader"] = reader
+        src_entry.configure(state="normal")
+        src_entry.delete(0, "end")
+        src_entry.insert(0, str(path))
+        src_entry.configure(state="readonly")
+
+        # Popular combobox de abas
+        sheet_combo["values"] = reader.sheet_names
+        # Seleciona automaticamente "FRE" se existir
+        if "FRE" in reader.sheet_names:
+            sheet_combo.set("FRE")
+        elif reader.sheet_names:
+            sheet_combo.set(reader.sheet_names[0])
+
+    def select_dest():
+        path_str = filedialog.askopenfilename(
+            title="Selecione a planilha DESTINO",
+            filetypes=[("Planilhas Excel", "*.xlsm *.xlsx *.xls"), ("Todos", "*.*")]
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        state["dest_path"] = path
+        dst_entry.configure(state="normal")
+        dst_entry.delete(0, "end")
+        dst_entry.insert(0, str(path))
+        dst_entry.configure(state="readonly")
+
+    def on_select_sheet(event=None):
+        state["sheet_name"] = sheet_combo.get()
+
+    def detectar():
+        if not state["source_path"] or not state["reader"]:
+            messagebox.showwarning("Atenção", "Selecione a planilha FONTE.")
+            return
+        if not state["sheet_name"]:
+            messagebox.showwarning("Atenção", "Selecione a aba de origem (ex.: FRE).")
+            return
+        try:
+            sheet = state["reader"].load_sheet(state["sheet_name"])
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao carregar a aba: {e}")
+            return
+
+        state["sheet"] = sheet
+        mappings = build_mappings()
+        results = []
+        for mapping in mappings:
+            value, origin_cell, status = resolve_mapping(sheet, mapping)
+            if value is None and mapping.default_sources:
+                default_value, default_origin, default_status = fetch_from_default_sources(sheet, mapping)
+                if default_value is not None:
+                    value, origin_cell, status = default_value, default_origin, default_status
+            results.append(MappingResult(mapping=mapping, value=value, source_cell=origin_cell, status=status))
+
+        state["results"] = results
+        rebuild_results_table()
+
+    def rebuild_results_table():
+        # Limpar conteúdo anterior
+        for w in scroll_frame.winfo_children():
+            w.destroy()
+        state["entry_vars"] = []
+
+        headers = ["Campo (LAE)", "Valor (editável)", "Origem", "Status"]
+        for c, h in enumerate(headers):
+            lbl = ttk.Label(scroll_frame, text=h, font=("", 10, "bold"))
+            lbl.grid(row=0, column=c, sticky="w", padx=6, pady=(4, 6))
+
+        for i, res in enumerate(state["results"], start=1):
+            ttk.Label(scroll_frame, text=res.mapping.description).grid(row=i, column=0, sticky="w", padx=6, pady=2)
+            var = ttk.Entry(scroll_frame)
+            var.insert(0, res.value or "")
+            var.grid(row=i, column=1, sticky="we", padx=6, pady=2)
+            scroll_frame.grid_columnconfigure(1, weight=1)
+
+            ttk.Label(scroll_frame, text=res.source_cell or "").grid(row=i, column=2, sticky="w", padx=6, pady=2)
+            ttk.Label(scroll_frame, text=res.status or "").grid(row=i, column=3, sticky="w", padx=6, pady=2)
+
+            state["entry_vars"].append(var)
+
+    def salvar():
+        if not state["dest_path"]:
+            messagebox.showwarning("Atenção", "Selecione a planilha DESTINO.")
+            return
+        if not state["sheet"]:
+            messagebox.showwarning("Atenção", "Clique em 'Detectar' antes de salvar.")
+            return
+
+        # Atualiza os valores a partir dos campos editáveis, interpretando A1 quando possível
+        updated_results: List[MappingResult] = []
+        for res, entry in zip(state["results"], state["entry_vars"]):
+            text = entry.get().strip()
+            if text == "":
+                res.value = None
+                res.status = "mantido vazio"
+                updated_results.append(res)
+                continue
+
+            val, origin, st = manual_input_to_value(text, state["sheet"])
+            if val is None and origin is not None:
+                # célula referenciada vazia
+                messagebox.showwarning("Aviso", f"A célula {origin} está vazia para '{res.mapping.description}'.")
+                res.value = None
+                res.source_cell = origin
+                res.status = st
+            else:
+                res.value = val
+                res.source_cell = origin if origin is not None else "informado pelo usuário"
+                res.status = st
+            updated_results.append(res)
+
+        try:
+            backup_path = create_backup(state["dest_path"])
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao criar backup: {e}")
+            return
+
+        try:
+            save_to_destination(state["dest_path"], updated_results)
+        except SystemExit as e:
+            messagebox.showerror("Erro", str(e))
+            return
+        except Exception as e:
+            messagebox.showerror("Erro ao salvar", str(e))
+            return
+
+        messagebox.showinfo("Sucesso", f"Concluído!\nBackup salvo como:\n{backup_path.name}")
+
+    # ----- Layout -----
+    container = ttk.Frame(root, padding=10)
+    container.pack(fill="both", expand=True)
+
+    # Linha 1: Fonte
+    row1 = ttk.Frame(container)
+    row1.pack(fill="x", pady=4)
+    ttk.Label(row1, text="Planilha FONTE:").pack(side="left")
+    src_entry = ttk.Entry(row1)
+    src_entry.pack(side="left", fill="x", expand=True, padx=6)
+    src_entry.configure(state="readonly")
+    ttk.Button(row1, text="Escolher…", command=select_source).pack(side="left")
+
+    # Linha 2: Destino
+    row2 = ttk.Frame(container)
+    row2.pack(fill="x", pady=4)
+    ttk.Label(row2, text="Planilha DESTINO:").pack(side="left")
+    dst_entry = ttk.Entry(row2)
+    dst_entry.pack(side="left", fill="x", expand=True, padx=6)
+    dst_entry.configure(state="readonly")
+    ttk.Button(row2, text="Escolher…", command=select_dest).pack(side="left")
+
+    # Linha 3: Aba
+    row3 = ttk.Frame(container)
+    row3.pack(fill="x", pady=4)
+    ttk.Label(row3, text="Aba de origem:").pack(side="left")
+    sheet_combo = ttk.Combobox(row3, state="readonly", width=40)
+    sheet_combo.pack(side="left", padx=6)
+    sheet_combo.bind("<<ComboboxSelected>>", on_select_sheet)
+    ttk.Button(row3, text="Detectar", command=detectar).pack(side="left", padx=4)
+
+    # Tabela rolável de resultados
+    table_container = ttk.Frame(container)
+    table_container.pack(fill="both", expand=True, pady=(8, 6))
+
+    canvas = Canvas(table_container)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar = ttk.Scrollbar(table_container, orient="vertical", command=canvas.yview)
+    scrollbar.pack(side="right", fill="y")
+    canvas.configure(yscrollcommand=scrollbar.set)
+
+    scroll_frame = ttk.Frame(canvas)
+    scroll_window = canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
+
+    def on_configure(event):
+        canvas.configure(scrollregion=canvas.bbox("all"))
+    scroll_frame.bind("<Configure>", on_configure)
+
+    def resize_canvas(event):
+        canvas.itemconfig(scroll_window, width=event.width)
+    canvas.bind("<Configure>", resize_canvas)
+
+    # Botões finais
+    btns = ttk.Frame(container)
+    btns.pack(fill="x", pady=(6, 0))
+    ttk.Button(btns, text="Salvar na planilha destino", command=salvar).pack(side="right")
+    ttk.Button(btns, text="Fechar", command=root.destroy).pack(side="right", padx=6)
+
+    root.minsize(860, 520)
+    root.mainloop()
+
+
 if __name__ == "__main__":  # pragma: no cover - execução direta
-    main()
+    # Use GUI by default; fall back to CLI with --cli
+    if "--cli" in sys.argv:
+        main_cli()
+    else:
+        try:
+            run_gui()
+        except Exception as e:
+            # In case GUI is not available (e.g., headless servers), fall back to CLI
+            print(f"Falha ao iniciar GUI ({e}). Iniciando modo CLI…")
+            main_cli()
